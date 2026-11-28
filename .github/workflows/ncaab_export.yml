@@ -4,11 +4,11 @@ on:
     - cron: "47 10 * * *"   # before the NCAAB engine's morning run (11:13 UTC)
   workflow_dispatch: {}
 permissions:
-  contents: read
+  contents: write
 jobs:
   export:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,4 +18,8 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          ENGINE_PAT: ${{ secrets.ENGINE_PAT }}
+      - name: Save
+        run: |
+          git config user.name "collector"; git config user.email "$(git log -1 --pretty=%ae)"
+          git add ncaab/ && git commit -m "NCAAB lines export" || exit 0
+          for i in 1 2 3; do git pull -q --rebase && git push && break; sleep 10; done
