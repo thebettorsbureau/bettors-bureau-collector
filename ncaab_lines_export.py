@@ -1,8 +1,9 @@
 """NCAAB lines export (Nov 28): from the 5-minute Supabase snapshots -> one row per game with the OPENER (book 30) and the
-TRUE CLOSE (last consensus book-15 line captured before tip), spread + moneyline. Pushed to the engine repo as
-home/ncaab/an_lines_SEASON.csv, so the engine grades line value vs the real close and can shadow-test past days.
-env: SUPABASE_URL, SUPABASE_KEY, ENGINE_PAT"""
-import os, io, csv, json, base64, requests, datetime as dt
+TRUE CLOSE (last consensus book-15 line captured before tip), spread + moneyline. Saved as
+ncaab/an_lines_SEASON.csv in THIS repo (the engine downloads it), so the engine grades line value vs the real close and can
+shadow-test past days. Incremental: games already exported and finished are kept, only newer games are queried.
+env: SUPABASE_URL, SUPABASE_KEY"""
+import os, csv, requests, datetime as dt
 from zoneinfo import ZoneInfo
 SB_URL=(os.environ.get('SUPABASE_URL') or 'https://qkvkupbekkozhmqqvxqh.supabase.co').rstrip('/'); KEY=os.environ['SUPABASE_KEY']
 SB={'apikey':KEY,'Authorization':f'Bearer {KEY}'}
@@ -14,8 +15,15 @@ def get(table,params):
         rows=r.json(); out+=rows
         if len(rows)<1000: return out
         off+=1000
+OUTF=f'ncaab/an_lines_{SEASON}.csv'; os.makedirs('ncaab',exist_ok=True)
+KEEP=[]
+if os.path.exists(OUTF):
+    cut=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(hours=8)).isoformat()
+    KEEP=[r for r in csv.DictReader(open(OUTF)) if r['start_utc'] and r['start_utc']<cut and r['close_spread_home']]
+done={str(r['game_id']) for r in KEEP}
 G=get('live_games',{'select':'game_id,start_time,home_team,away_team,status,home_score,away_score','sport':'eq.ncaab','start_time':f'gte.{SINCE}','order':'game_id.asc'})
-print('games',len(G))
+G=[g for g in G if str(g['game_id']) not in done]
+print('games to query',len(G),'| kept',len(KEEP),flush=True)
 # the odds table is big: ask for a few games at a time (one big ordered query times out), sort here
 ids=[g['game_id'] for g in G]; O=[]
 for i in range(0,len(ids),25):
@@ -44,17 +52,8 @@ for g in G:
        'close_ml_home':last(15,'moneyline','home','odds'),'close_ml_away':last(15,'moneyline','away','odds'),
        'first_seen_utc':pre[0]['captured_at'] if pre else None,'home_score':g.get('home_score'),'away_score':g.get('away_score')}
     rows.append(r)
-buf=io.StringIO(); w=csv.DictWriter(buf,fieldnames=list(rows[0].keys()) if rows else ['game_id']); w.writeheader(); w.writerows(rows)
-print('rows',len(rows))
-# push to the engine repo
-REPO='thebettorsbureau/bettors-bureau-nba-engine'; PATH=f'home/ncaab/an_lines_{SEASON}.csv'
-H={'Authorization':f"token {os.environ['ENGINE_PAT']}",'Accept':'application/vnd.github+json'}
-cur=requests.get(f'https://api.github.com/repos/{REPO}/contents/{PATH}',headers=H,timeout=60)
-body={'message':f'NCAAB lines export ({len(rows)} games)','content':base64.b64encode(buf.getvalue().encode()).decode()}
-if cur.status_code==200: body['sha']=cur.json()['sha']
-for k in range(3):
-    p=requests.put(f'https://api.github.com/repos/{REPO}/contents/{PATH}',headers=H,data=json.dumps(body),timeout=120)
-    if p.status_code<300: print('pushed',PATH); break
-    cur=requests.get(f'https://api.github.com/repos/{REPO}/contents/{PATH}',headers=H,timeout=60)
-    if cur.status_code==200: body['sha']=cur.json()['sha']
-else: raise SystemExit(f'push failed {p.status_code} {p.text[:200]}')
+rows=KEEP+rows; rows.sort(key=lambda r:(r['date_et'],str(r['game_id'])))
+with open(OUTF,'w',newline='') as fh:
+    w=csv.DictWriter(fh,fieldnames=['game_id','date_et','start_utc','home','away','open_spread_home','close_spread_home','open_ml_home','open_ml_away',
+                                    'close_ml_home','close_ml_away','first_seen_utc','home_score','away_score']); w.writeheader(); w.writerows(rows)
+print('rows',len(rows),flush=True)
