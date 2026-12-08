@@ -64,6 +64,7 @@ def detect_an_auth():
     """Try common ways of sending the Pro token; keep the one that unlocks date-based history."""
     if not AN_TOKEN:
         print("AN auth: no AN_TOKEN set (public feed only)")
+        RUN_FLAGS.update(auth_mode="no_token", auth_degraded=True)
         return
     base = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
     tries = [
@@ -79,26 +80,96 @@ def detect_an_auth():
         tries.insert(0, (f"{AN_HEADER} (custom)", {**base, AN_HEADER: f"{AN_SCHEME} {AN_TOKEN}".strip()}, {}))
     test = {"bookIds": BOOKS, "periods": "event", "date": "20260317", "division": "D1", "tournament": "0"}
 
-    def pro_count(hdr, qp):
+    def pro_count(hdr, qp, label):
+        rec, r = _attempt(_req("ncaab", "auth_probe", test, label), 1), None
         try:
             r = requests.get(AN.format(sport="ncaab"), headers=hdr, timeout=30, params={**test, **qp})
-            g = r.json().get("games", []) if r.status_code == 200 else []
+            if r.status_code == 200:
+                body = r.json()
+                _finish(rec, r, *_games_shape(body))
+                g = body.get("games", [])
+            else:
+                _finish(rec, r)
+                g = []
             return sum(1 for x in g if x.get("pro_report"))
-        except Exception:
+        except Exception as e:
+            if "outcome" not in rec:
+                _finish(rec, r, "parse_error" if isinstance(e, ValueError) else "network_error", exc=e)
             return -1
 
-    anon = pro_count(base, {})
+    anon = pro_count(base, {}, "anonymous")
     print(f"AN auth: public feed shows pro report on {anon} test games")
-    for name, hdr, qp in tries:
-        n = pro_count(hdr, qp)
+    for i, (name, hdr, qp) in enumerate(tries):
+        n = pro_count(hdr, qp, f"method_{i + 1}")
         if n > anon:
             AN_HEADERS.clear(); AN_HEADERS.update(hdr); AN_PARAMS.update(qp)
             print(f"AN auth: token accepted via {name} (pro report on {n} test games)")
+            RUN_FLAGS.update(auth_mode=f"token_accepted_method_{i + 1}", auth_degraded=False)
             return
     print("AN auth: token NOT accepted by any method (public feed only)")
+    RUN_FLAGS.update(auth_mode="token_not_accepted", auth_degraded=True)
 
 
 NOW = datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------------- telemetry (observability only)
+# One row per Action Network request attempt, one row per run. It never changes what is fetched,
+# parsed or written, or live_odds.captured_at. Telemetry writes are time-bounded and never raise.
+import uuid
+
+RUN_ID = str(uuid.uuid4())
+CODE_VERSION = "gh-" + (os.environ.get("GITHUB_SHA") or "local")[:12] + "+attemptlog-v2"
+ATTEMPTS, SPORT_STATS = [], {}
+RUN_FLAGS = {"auth_mode": None, "auth_degraded": None}
+VARIANT_KEYS = ("division", "tournament")   # allowlist: the only request params stored
+TL_BUDGET_S = 12                            # total time telemetry writes may take per run
+TL_TIMEOUT = (3, 5)                         # connect / read seconds per telemetry request
+OK_OUTCOMES = ("ok", "ok_empty")
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _req(sport, kind, params, label=None):
+    """Identity of one logical request; shared by all of its retry attempts."""
+    d = params.get("date")
+    variant = "&".join(f"{k}={params[k]}" for k in VARIANT_KEYS if k in params)
+    return {"request_id": str(uuid.uuid4()), "sport": sport, "request_kind": kind,
+            "req_date": f"{d[:4]}-{d[4:6]}-{d[6:8]}" if d and len(d) == 8 else None,
+            "variant": "&".join(x for x in (variant, label) if x) or None}
+
+
+def _attempt(req, n):
+    return {"collector": "gh_loop", "run_id": RUN_ID, "code_version": CODE_VERSION,
+            "run_started_at": NOW.isoformat(), **req, "attempt_no": n, "requested_at": _now()}
+
+
+def _games_shape(body):
+    """Valid only when the body is an object with a games list. Anything else is invalid_shape,
+    never a legitimate empty schedule."""
+    if isinstance(body, dict) and isinstance(body.get("games"), list):
+        return ("ok" if body["games"] else "ok_empty"), len(body["games"])
+    return "invalid_shape", None
+
+
+def _finish(rec, r=None, outcome=None, games=None, exc=None):
+    if r is not None:
+        rec["http_status"] = r.status_code
+        rec["headers_at"] = (datetime.fromisoformat(rec["requested_at"]) + r.elapsed).isoformat()  # headers arrived
+    rec["completed_at"] = _now()                                                                      # body read + parsed
+    rec["outcome"] = outcome or ("http_error" if r is not None and r.status_code != 200 else "ok")
+    rec["games_returned"] = games
+    rec["error"] = type(exc).__name__ if exc is not None else None
+    ATTEMPTS.append(rec)
+
+
+def _err_code(e):
+    """Sanitized error code: never the exception message (it can hold URLs, params or response text)."""
+    if isinstance(e, SbWriteError):
+        return f"sb:{e.table}:{e.status}"
+    return type(e).__name__
 
 
 # ---------------------------------------------------------------- fetch
@@ -108,22 +179,37 @@ def fetch_sport(sport):
     for day in (NOW - timedelta(days=1), NOW, NOW + timedelta(days=1)):
         for variant in SPORT_VARIANTS.get(sport, [{}]):
             params = {"bookIds": BOOKS, "periods": "event", "date": day.strftime("%Y%m%d"), **variant, **AN_PARAMS}
+            req = _req(sport, "main", params)
             for attempt in range(3):
+                rec, r = _attempt(req, attempt + 1), None
                 try:
                     r = requests.get(AN.format(sport=sport), params=params, headers=AN_HEADERS, timeout=30)
                     if r.status_code == 200:
-                        for g in r.json().get("games", []):
+                        try:
+                            body = r.json()
+                        except ValueError as e:
+                            _finish(rec, r, "parse_error", exc=e)
+                            raise
+                        _finish(rec, r, *_games_shape(body))
+                        for g in body.get("games", []):
                             games[g["id"]] = g
                         break
-                except requests.RequestException:
-                    pass
+                    _finish(rec, r)
+                except requests.RequestException as e:
+                    if "outcome" not in rec:
+                        _finish(rec, r, "network_error", exc=e)
                 time.sleep(2 * (attempt + 1))
             # 1st-half / 1st-quarter lines (for the derivative-pricing study); never breaks the main pull
+            rec, r = _attempt(_req(sport, "derivative", params), 1), None
             try:
                 pp = dict(params, periods="firsthalf,firstquarter")
                 r = requests.get(AN.format(sport=sport), params=pp, headers=AN_HEADERS, timeout=30)
+                if r.status_code != 200:
+                    _finish(rec, r)
                 if r.status_code == 200:
-                    for g in r.json().get("games", []):
+                    body = r.json()
+                    _finish(rec, r, *_games_shape(body))
+                    for g in body.get("games", []):
                         if g["id"] not in games:
                             continue
                         base = games[g["id"]].setdefault("markets", {}) or {}
@@ -131,8 +217,9 @@ def fetch_sport(sport):
                             for per in ("firsthalf", "firstquarter"):
                                 if (mk or {}).get(per):
                                     base.setdefault(bk, {})[per] = mk[per]
-            except Exception:
-                pass
+            except Exception as e:
+                if "outcome" not in rec:
+                    _finish(rec, r, "parse_error" if isinstance(e, ValueError) else "network_error", exc=e)
     return list(games.values())
 
 
@@ -262,7 +349,14 @@ def sb_get_latest(prefixes):
     return latest
 
 
-def sb_post(table, rows, upsert_on=None):
+class SbWriteError(RuntimeError):
+    """Same message as the RuntimeError raised before; table and status kept for sanitized telemetry."""
+    def __init__(self, table, status, text):
+        super().__init__(f"{table}: {status} {text[:300]}")
+        self.table, self.status = table, status
+
+
+def sb_post(table, rows, upsert_on=None, track=None, key=None):
     if not rows:
         return
     url = f"{SB_URL}/rest/v1/{table}"
@@ -275,7 +369,9 @@ def sb_post(table, rows, upsert_on=None):
     for i in range(0, len(rows), 500):
         r = requests.post(url, headers=hdr, data=json.dumps(rows[i:i + 500]), timeout=120)
         if r.status_code >= 300:
-            raise RuntimeError(f"{table}: {r.status_code} {r.text[:300]}")
+            raise SbWriteError(table, r.status_code, r.text)
+        if track is not None:   # rows confirmed written (by 500-row chunk); a mid-table failure keeps the partial count
+            track[key or table] = track.get(key or table, 0) + len(rows[i:i + 500])
 
 
 # ---------------------------------------------------------------- main
@@ -289,34 +385,47 @@ def run(dry=False):
             gm, o, s, sc = parse_game(sport, g)
             games.append(gm); odds += o; sigs += s
             if sc: scores.append(sc)
+        st = SPORT_STATS[sport] = {"games": len(games), "odds_seen": len(odds), "signals_seen": len(sigs),
+                                   "confirmed": {}, "write_complete": False}
         if not games:
             print(f"{sport}: no games")
+            st["write_complete"] = True   # nothing to write
             continue
-        latest = {} if dry else sb_get_latest([f"o|{sport}|", f"s|{sport}|"])
-        o_new, o_lat = changed_only(odds, odds_key, odds_hash, latest)
-        s_new, s_lat = changed_only(sigs, sig_key, sig_hash, latest)
-        cap = NOW.isoformat()
-        for r in o_new + s_new:
-            r["captured_at"] = cap
-        if not dry:
-            sb_post("live_games", games, upsert_on="sport,game_id")
-            o_main = [r for r in o_new if not r["market"].startswith(("1h_", "1q_"))]
-            o_der = [r for r in o_new if r["market"].startswith(("1h_", "1q_"))]
-            sb_post("live_odds", o_main)
-            try:
-                sb_post("live_odds", o_der)
-                if o_der: print(f"{sport}: 1H/1Q lines written {len(o_der)}")
-            except Exception as e:
-                print(f"{sport}: 1H/1Q write skipped: {str(e)[:200]}")
-            sb_post("live_signals", s_new)
-            for r in scores:
+        try:
+            latest = {} if dry else sb_get_latest([f"o|{sport}|", f"s|{sport}|"])
+            o_new, o_lat = changed_only(odds, odds_key, odds_hash, latest)
+            s_new, s_lat = changed_only(sigs, sig_key, sig_hash, latest)
+            st.update(odds_changed=len(o_new), signals_changed=len(s_new))
+            cap = NOW.isoformat()
+            for r in o_new + s_new:
                 r["captured_at"] = cap
-            try:
-                sb_post("live_scores", scores)
-            except Exception as e:
-                print("live_scores skipped:", e)
-            sb_post("live_latest", [{"k": k, "h": h, "updated_at": cap} for k, h in {**o_lat, **s_lat}.items()],
-                    upsert_on="k")
+            if not dry:
+                ok = st["confirmed"]
+                sb_post("live_games", games, upsert_on="sport,game_id", track=ok)
+                o_main = [r for r in o_new if not r["market"].startswith(("1h_", "1q_"))]
+                o_der = [r for r in o_new if r["market"].startswith(("1h_", "1q_"))]
+                st["odds_derivative_changed"] = len(o_der)
+                sb_post("live_odds", o_main, track=ok)
+                try:
+                    sb_post("live_odds", o_der, track=ok, key="live_odds_derivative")
+                    if o_der: print(f"{sport}: 1H/1Q lines written {len(o_der)}")
+                except Exception as e:
+                    st["derivative_write_error"] = _err_code(e)
+                    print(f"{sport}: 1H/1Q write skipped: {str(e)[:200]}")
+                sb_post("live_signals", s_new, track=ok)
+                for r in scores:
+                    r["captured_at"] = cap
+                try:
+                    sb_post("live_scores", scores, track=ok)
+                except Exception as e:
+                    st["scores_write_error"] = _err_code(e)
+                    print("live_scores skipped:", e)
+                sb_post("live_latest", [{"k": k, "h": h, "updated_at": cap} for k, h in {**o_lat, **s_lat}.items()],
+                        upsert_on="k", track=ok)
+            st["write_complete"] = not dry
+        except BaseException as e:
+            st["write_error"] = _err_code(e)
+            raise
         print(f"{sport}: {len(games)} games | odds {len(odds)} seen, {len(o_new)} changed | "
               f"signals {len(sigs)} seen, {len(s_new)} changed")
         tot["games"] += len(games); tot["odds_seen"] += len(odds); tot["odds_written"] += len(o_new)
@@ -326,6 +435,56 @@ def run(dry=False):
         requests.delete(f"{SB_URL}/rest/v1/live_latest", params={"updated_at": f"lt.{cutoff}"}, headers=SB, timeout=60)
     print("TOTAL", tot)
     return tot
+
+
+# ---------------------------------------------------------------- telemetry write
+def _summary():
+    reqs = {}
+    for a in ATTEMPTS:
+        reqs.setdefault(a["request_id"], []).append(a)
+    failed = {"main": 0, "derivative": 0, "auth_probe": 0}
+    for v in reqs.values():
+        if not any(x["outcome"] in OK_OUTCOMES for x in v):
+            failed[v[0]["request_kind"]] += 1
+    return len(reqs), failed
+
+
+def _tl_post(table, rows, deadline):
+    hdr = {**SB, "Prefer": "return=minimal"}
+    for i in range(0, len(rows), 500):
+        if time.monotonic() > deadline:
+            raise TimeoutError("telemetry budget")
+        r = requests.post(f"{SB_URL}/rest/v1/{table}", headers=hdr, data=json.dumps(rows[i:i + 500]), timeout=TL_TIMEOUT)
+        if r.status_code >= 300:
+            raise SbWriteError(table, r.status_code, "")
+
+
+def log_run(status, error=None):
+    """Run row first (so missing attempt rows are detectable), then attempt rows. Never raises."""
+    if not SB_KEY:
+        return
+    try:
+        n_req, failed = _summary()
+        writes_ok = all(v.get("write_complete") for v in SPORT_STATS.values())
+        if status is None:
+            if failed["main"] or not writes_ok:
+                status = "partial"
+            elif failed["derivative"] or RUN_FLAGS["auth_degraded"] or any(
+                    "derivative_write_error" in v or "scores_write_error" in v for v in SPORT_STATS.values()):
+                status = "degraded"
+            else:
+                status = "ok"
+        deadline = time.monotonic() + TL_BUDGET_S
+        _tl_post("collector_runs", [{
+            "run_id": RUN_ID, "collector": "gh_loop", "code_version": CODE_VERSION,
+            "run_started_at": NOW.isoformat(), "finished_at": _now(), "status": status, "error_code": error,
+            "auth_mode": RUN_FLAGS["auth_mode"], "auth_degraded": RUN_FLAGS["auth_degraded"],
+            "request_count": n_req, "attempt_count": len(ATTEMPTS),
+            "main_failed": failed["main"], "derivative_failed": failed["derivative"],
+            "auth_probe_failed": failed["auth_probe"], "sports": SPORT_STATS}], deadline)
+        _tl_post("collector_attempts", ATTEMPTS, deadline)
+    except Exception as e:
+        print("telemetry write failed:", _err_code(e))
 
 
 def kick_engine():
@@ -379,9 +538,15 @@ def kick_engine():
 if __name__ == "__main__":
     if not SB_KEY and "--dry" not in sys.argv:
         sys.exit("SUPABASE_KEY not set")
+    _status, _err = None, None
     try:
         run(dry="--dry" in sys.argv)
+    except BaseException as e:
+        _status, _err = "failed", _err_code(e)
+        raise
     finally:
+        if "--dry" not in sys.argv:
+            log_run(_status, _err)
         try: kick_engine()
         except Exception as e: print("kick_engine failed", e)
 

@@ -1,0 +1,50 @@
+name: Collector telemetry watch
+# External check that both odds collectors are running and reporting complete telemetry.
+# Read-only: queries the collector_health view. A problem fails this run, which makes GitHub email the
+# workflow owner. Details go to the run summary only (this repo is public, so no issues are opened).
+on:
+  schedule:
+    - cron: "23 * * * *"   # hourly
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check collector health
+        env:
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+          from datetime import datetime, timezone
+          url = "https://qkvkupbekkozhmqqvxqh.supabase.co/rest/v1/collector_health?select=*"
+          key = os.environ["SUPABASE_KEY"]
+          req = urllib.request.Request(url, headers={"apikey": key, "Authorization": f"Bearer {key}"})
+          try:
+              rows = json.load(urllib.request.urlopen(req, timeout=30))
+          except Exception as e:
+              print(f"::error::health query failed: {type(e).__name__}"); sys.exit(1)
+          now = datetime.now(timezone.utc)
+          age = lambda t: None if not t else (now - datetime.fromisoformat(t)).total_seconds() / 60
+          # Thresholds: a collector is late if no run for this many minutes, or too few runs in the last hour.
+          LATE_MIN = {"edge": 25, "gh_loop": 20}
+          MIN_RUNS_1H = {"edge": 4, "gh_loop": 6}
+          problems, lines = [], ["| collector | last run (min ago) | runs 1h | degraded | partial | failed | incomplete telemetry 2h |", "|---|---|---|---|---|---|---|"]
+          for r in rows:
+              c, a = r["collector"], age(r["last_run_at"])
+              lines.append(f"| {c} | {'never' if a is None else round(a)} | {r['runs_1h']} | {r['degraded_1h']} | {r['partial_1h']} | {r['failed_1h']} | {r['incomplete_telemetry_2h']} |")
+              if a is None or a > LATE_MIN[c]: problems.append(f"{c}: no run recorded" if a is None else f"{c}: no run for {round(a)} min")
+              if r["runs_1h"] < MIN_RUNS_1H[c]: problems.append(f"{c}: only {r['runs_1h']} runs in the last hour")
+              if r["failed_1h"]: problems.append(f"{c}: {r['failed_1h']} failed runs in the last hour")
+              if r["incomplete_telemetry_2h"]: problems.append(f"{c}: {r['incomplete_telemetry_2h']} runs with missing attempt rows")
+          odds_age = age(rows[0]["last_odds_at"]) if rows else None
+          lines.append(f"\nNewest live_odds row: {'none' if odds_age is None else round(odds_age)} min ago")
+          if odds_age is None or odds_age > 90: problems.append("live_odds: no new rows for 90+ min")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("\n".join(lines) + "\n\n" + ("**Problems:**\n- " + "\n- ".join(problems) if problems else "All checks passed.") + "\n")
+          for p in problems: print(f"::error::{p}")
+          sys.exit(1 if problems else 0)
+          PY
