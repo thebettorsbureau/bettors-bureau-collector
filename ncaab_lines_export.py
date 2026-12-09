@@ -29,7 +29,7 @@ ids=[g['game_id'] for g in G]; O=[]
 for i in range(0,len(ids),25):
     chunk=','.join(str(x) for x in ids[i:i+25])
     O+=get('live_odds',{'select':'game_id,book_id,market,side,value,odds,captured_at','game_id':f'in.({chunk})','book_id':'in.(15,30)',
-                        'market':'in.(spread,moneyline)','is_live':'eq.false'})
+                        'market':'in.(spread,moneyline)','is_live':'eq.false','sport':'eq.ncaab'})   # Dec 9: sport filter lets Postgres use the (sport, game_id, market) index; without it the query passed the 8 s API timeout
 O.sort(key=lambda o:o['captured_at'])
 print('odds rows',len(O))
 by={}
