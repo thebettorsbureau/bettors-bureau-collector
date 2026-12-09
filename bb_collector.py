@@ -497,43 +497,64 @@ def kick_engine():
     now=_dt.datetime.now(ZoneInfo("America/New_York")); day=now.strftime("%Y-%m-%d")
     api="https://api.github.com/repos/thebettorsbureau/bettors-bureau-nba-engine"
     h={"Authorization":f"Bearer {tok}","Accept":"application/vnd.github+json"}
-    def done(mode):
-        try:
-            r=requests.get(f"{api}/contents/runs_done.txt",headers=h,timeout=20).json()
-            return f"{day} {mode}" in base64.b64decode(r["content"]).decode()
-        except Exception: return False
-    def running():
-        try:
-            r=requests.get(f"{api}/actions/workflows/nightly.yml/runs",params={"status":"in_progress","per_page":1},headers=h,timeout=20).json()
-            q=requests.get(f"{api}/actions/workflows/nightly.yml/runs",params={"status":"queued","per_page":1},headers=h,timeout=20).json()
-            return r.get("total_count",0)+q.get("total_count",0)>0
-        except Exception: return True
+    def gj(url,params=None,what=""):
+        """GET JSON with one retry. Returns None if still unavailable (logged with a coded reason)."""
+        err=None
+        for i in range(2):
+            try:
+                r=requests.get(url,params=params,headers=h,timeout=20)
+                if r.status_code==200: return r.json()
+                err=f"http_{r.status_code}"
+            except Exception as e: err=type(e).__name__
+            if i==0: time.sleep(3)
+        print(f"kick_engine: {what} check unavailable ({err})"); return None
+    # Dec 9: every check is tri-state: True / False = confirmed, None = unknown. Nothing is dispatched on an unknown status
+    # (before, an error read as "full not done" -> extra FULL run, or as "running" -> silent skip). Windows are unchanged.
+    def done_in(path,mode,what):
+        r=gj(f"{api}/contents/{path}",what=what)
+        try: return f"{day} {mode}" in base64.b64decode(r["content"]).decode()
+        except Exception: return None
+    def running_wf(wf,what):
+        n=0
+        for st in ("in_progress","queued"):
+            r=gj(f"{api}/actions/workflows/{wf}/runs",{"status":st,"per_page":1},f"{what}_{st}")
+            if not isinstance(r,dict) or "total_count" not in r: return None
+            n+=r["total_count"]
+        return n>0
     def fire(wf,inputs=None):
-        requests.post(f"{api}/actions/workflows/{wf}/dispatches",headers=h,json={"ref":"main",**({"inputs":inputs} if inputs else {})},timeout=20)
-        print("engine dispatched",wf,inputs or "")
+        r=requests.post(f"{api}/actions/workflows/{wf}/dispatches",headers=h,json={"ref":"main",**({"inputs":inputs} if inputs else {})},timeout=20)
+        print("engine dispatched",wf,inputs or "","" if r.status_code==204 else f"(dispatch http_{r.status_code})")
+    def skip(what,**st): print(f"kick_engine: {what} skipped ({', '.join(f'{k}={v}' for k,v in st.items())})")
     m=now.hour*60+now.minute
-    if 12*60+40<=m<15*60+30 and not done("full") and not running(): fire("nightly.yml",{"mode":"full"})
-    if 11*60<=m<22*60+30 and now.minute%30<5 and done("full") and not running(): fire("nightly.yml",{"mode":"pretip"})   # Nov 25: every 30 min 11:00-10:30 ET, so early tips and late West games get reads right up to their lock
+    nba_done=None
+    if 12*60+40<=m<15*60+30 or (11*60<=m<22*60+30 and now.minute%30<5):
+        nba_done=done_in("runs_done.txt","full","nba_runs_done")
+    if 12*60+40<=m<15*60+30:
+        if nba_done is False:
+            run_=running_wf("nightly.yml","nba")
+            if run_ is False: fire("nightly.yml",{"mode":"full"})
+            elif run_ is None: skip("NBA full", full_done=nba_done, running=run_)
+        elif nba_done is None: skip("NBA full", full_done=None)
+    if 11*60<=m<22*60+30 and now.minute%30<5:   # Nov 25: every 30 min 11:00-10:30 ET, so early tips and late West games get reads right up to their lock
+        run_=running_wf("nightly.yml","nba") if nba_done else None
+        if nba_done and run_ is False: fire("nightly.yml",{"mode":"pretip"})
+        else: skip("NBA pretip slot", full_done=nba_done, running=run_)
     if 10<=now.hour<=20 and 5<=now.minute<10: fire("snapshots.yml")
     # ---- NHL (added Nov 18): GitHub skips/delays the NHL schedules too, so this loop starts them on time
-    def nhl_done():
-        try:
-            r=requests.get(f"{api}/contents/nhl/runs_done.txt",headers=h,timeout=20).json()
-            return f"{day} full" in base64.b64decode(r["content"]).decode()
-        except Exception: return False
-    def nhl_running():
-        try:
-            n=0
-            for st in ("in_progress","queued"):
-                n+=requests.get(f"{api}/actions/workflows/nhl_nightly.yml/runs",params={"status":st,"per_page":1},headers=h,timeout=20).json().get("total_count",0)
-            return n>0
-        except Exception: return True
     weekend=now.weekday()>=5
     nhl_start=(10*60+40) if weekend else (12*60+40)
-    if nhl_start<=m<16*60 and not nhl_done() and not nhl_running(): fire("nhl_nightly.yml",{"mode":"full"})       # publish + lock
-    if 16*60+15<=m<22*60 and now.minute%30<5 and not nhl_running(): fire("nhl_nightly.yml",{"mode":"pretip"})     # goalie / news updates every 30 min
+    if nhl_start<=m<16*60:
+        nd=done_in("nhl/runs_done.txt","full","nhl_runs_done")
+        if nd is False:
+            nr=running_wf("nhl_nightly.yml","nhl")
+            if nr is False: fire("nhl_nightly.yml",{"mode":"full"})       # publish + lock
+            elif nr is None: skip("NHL full", full_done=nd, running=nr)
+        elif nd is None: skip("NHL full", full_done=None)
+    if 16*60+15<=m<22*60 and now.minute%30<5:
+        nr=running_wf("nhl_nightly.yml","nhl")
+        if nr is False: fire("nhl_nightly.yml",{"mode":"pretip"})     # goalie / news updates every 30 min
+        else: skip("NHL pretip slot", running=nr)
     if 10<=now.hour<=22 and 5<=now.minute<10: fire("nhl_snapshots.yml")                                         # hourly lines for CLV
-
 
 if __name__ == "__main__":
     if not SB_KEY and "--dry" not in sys.argv:
