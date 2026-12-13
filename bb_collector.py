@@ -539,7 +539,7 @@ def kick_engine():
         run_=running_wf("nightly.yml","nba") if nba_done else None
         if nba_done and run_ is False: fire("nightly.yml",{"mode":"pretip"})
         else: skip("NBA pretip slot", full_done=nba_done, running=run_)
-    if 10<=now.hour<=20 and 5<=now.minute<10: fire("snapshots.yml")
+    snap_nba=10<=now.hour<=20 and 5<=now.minute<10   # Dec 2026: NBA + NHL snapshots now one merged job (snapshots.yml), fired once below
     # ---- NHL (added Nov 18): GitHub skips/delays the NHL schedules too, so this loop starts them on time
     weekend=now.weekday()>=5
     nhl_start=(10*60+40) if weekend else (12*60+40)
@@ -554,7 +554,8 @@ def kick_engine():
         nr=running_wf("nhl_nightly.yml","nhl")
         if nr is False: fire("nhl_nightly.yml",{"mode":"pretip"})     # goalie / news updates every 30 min
         else: skip("NHL pretip slot", running=nr)
-    if 10<=now.hour<=22 and 5<=now.minute<10: fire("nhl_snapshots.yml")                                         # hourly lines for CLV
+    snap_nhl=10<=now.hour<=22 and 5<=now.minute<10                                                              # hourly lines for CLV
+    if snap_nba or snap_nhl: fire("snapshots.yml",{"nba":str(snap_nba).lower(),"nhl":str(snap_nhl).lower()})   # same hours/windows as before
 
 if __name__ == "__main__":
     if not SB_KEY and "--dry" not in sys.argv:
