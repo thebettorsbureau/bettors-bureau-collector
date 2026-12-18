@@ -579,6 +579,23 @@ def kick_engine():
         if rb: skip("NHL pretip slot", mode=eff, retry_limit=rb)
         elif nr is False: fire("nhl_nightly.yml",{"mode":"pretip"})     # goalie / news updates every 30 min
         else: skip("NHL pretip slot", running=nr)
+    # ---- NFL (Dec 18 2026, approved interim; replaced later by central scheduling). GitHub runs the NFL crons hours late
+    # or not at all, so dispatch the SAME slots here, in US Eastern time (ZoneInfo handles DST). Dedup: the run title
+    # carries the slot id; skip if that slot is queued/running/succeeded; at most 2 attempts per slot. The engine also
+    # refuses a duplicate slot and its cron backups skip themselves (nfl.yml guard). Kickoff freezes stay in the engine.
+    NFL_SLOTS={3:[(16,7,"thu-tnf")],5:[(10,17,"sat-preview")],6:[(10,7,"sun-lock"),(11,23,"sun-1pm-inactives"),(14,47,"sun-4pm-inactives"),(18,43,"sun-snf-inactives")],
+               0:[(17,41,"mon-mnf")],1:[(8,13,"tue-grade")]}
+    for hh,mm,lab in NFL_SLOTS.get(now.weekday(),[]):
+        due=now.replace(hour=hh,minute=mm,second=0,microsecond=0)
+        if not (due<=now<due+_dt.timedelta(minutes=40)): continue
+        slot=f"{day}-{lab}"; due_u=due.astimezone(_dt.timezone.utc)
+        r=gj(f"{api}/actions/workflows/nfl.yml/runs",{"created":">="+(due_u-_dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),"per_page":50},"nfl_runs")
+        if not isinstance(r,dict) or "workflow_runs" not in r: skip("NFL slot",slot=slot,runs="unknown"); continue
+        mine=[x for x in r["workflow_runs"] if slot in (x.get("display_title") or "")]
+        if any(x["status"]!="completed" or x.get("conclusion")=="success" for x in mine): skip("NFL slot",slot=slot,state="already dispatched"); continue
+        if len(mine)>=2: skip("NFL slot",slot=slot,attempts=len(mine)); continue
+        fire("nfl.yml",{"slot":slot,"intended_utc":due_u.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "dispatched_utc":_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
     snap_nhl=10<=now.hour<=22 and 5<=now.minute<10                                                              # hourly lines for CLV
     if snap_nba or snap_nhl: fire("snapshots.yml",{"nba":str(snap_nba).lower(),"nhl":str(snap_nhl).lower()})   # same hours/windows as before
 
