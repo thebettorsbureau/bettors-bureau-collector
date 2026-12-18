@@ -525,6 +525,27 @@ def kick_engine():
         r=requests.post(f"{api}/actions/workflows/{wf}/dispatches",headers=h,json={"ref":"main",**({"inputs":inputs} if inputs else {})},timeout=20)
         print("engine dispatched",wf,inputs or "","" if r.status_code==204 else f"(dispatch http_{r.status_code})")
     def skip(what,**st): print(f"kick_engine: {what} skipped ({', '.join(f'{k}={v}' for k,v in st.items())})")
+    # Dec 18 2026 (approved): bounded retries. The engine records failures in <dir>/retry_state.json; after 3 persistent
+    # (or 6 transient) failures of the same mode with the same code version, stop dispatching that mode for the ET day.
+    # A code change in <dir>/ (fingerprint of top-level *.py + run.sh blob SHAs) re-opens attempts. Unknown -> dispatch
+    # (the engine's own guard is authoritative and applies the same rule to its backup crons).
+    def code_fp(d):
+        import hashlib
+        r=gj(f"{api}/contents/{d}",what=f"{d}_code_fp")
+        if not isinstance(r,list): return None
+        it=sorted(f"{e['name']} {e['sha']}" for e in r if e.get('type')=='file' and (e['name'].endswith('.py') or e['name']=='run.sh'))
+        return hashlib.sha256("\n".join(it).encode()).hexdigest()[:16]
+    def retry_blocked(d,mode):
+        try:
+            r=requests.get(f"{api}/contents/{d}/retry_state.json",headers=h,timeout=20)
+            if r.status_code!=200: return None
+            st=json.loads(base64.b64decode(r.json()["content"]).decode())
+        except Exception: return None
+        if st.get("day")!=day: return None
+        m_=(st.get("modes") or {}).get(mode) or {}
+        if m_.get("persistent",0)<3 and m_.get("transient",0)<6: return None
+        fp=code_fp(d)
+        return f"{m_.get('persistent',0)} persistent/{m_.get('transient',0)} transient failures, code unchanged ({m_.get('last_sig','')[:80]})" if fp and fp==m_.get("code_fp") else None
     m=now.hour*60+now.minute
     nba_done=None
     if 12*60+40<=m<15*60+30 or (11*60<=m<22*60+30 and now.minute%30<5):
@@ -546,13 +567,17 @@ def kick_engine():
     if nhl_start<=m<16*60:
         nd=done_in("nhl/runs_done.txt","full","nhl_runs_done")
         if nd is False:
-            nr=running_wf("nhl_nightly.yml","nhl")
-            if nr is False: fire("nhl_nightly.yml",{"mode":"full"})       # publish + lock
+            nr=running_wf("nhl_nightly.yml","nhl"); rb=retry_blocked("nhl","full")
+            if rb: skip("NHL full", retry_limit=rb)
+            elif nr is False: fire("nhl_nightly.yml",{"mode":"full"})       # publish + lock
             elif nr is None: skip("NHL full", full_done=nd, running=nr)
         elif nd is None: skip("NHL full", full_done=None)
     if 16*60+15<=m<22*60 and now.minute%30<5:
         nr=running_wf("nhl_nightly.yml","nhl")
-        if nr is False: fire("nhl_nightly.yml",{"mode":"pretip"})     # goalie / news updates every 30 min
+        # a pretip slot runs as FULL when today's card is not published yet, so it respects the full-mode retry limit then
+        eff="pretip" if done_in("nhl/runs_done.txt","full","nhl_runs_done") else "full"; rb=retry_blocked("nhl",eff)
+        if rb: skip("NHL pretip slot", mode=eff, retry_limit=rb)
+        elif nr is False: fire("nhl_nightly.yml",{"mode":"pretip"})     # goalie / news updates every 30 min
         else: skip("NHL pretip slot", running=nr)
     snap_nhl=10<=now.hour<=22 and 5<=now.minute<10                                                              # hourly lines for CLV
     if snap_nba or snap_nhl: fire("snapshots.yml",{"nba":str(snap_nba).lower(),"nhl":str(snap_nhl).lower()})   # same hours/windows as before
