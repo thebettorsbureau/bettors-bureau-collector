@@ -1,10 +1,17 @@
 name: NCAAB lines export
+# Dec 24 2026 (Change 28, approved): closing-line repair + no publication in this public repository.
+# The export (verified-start closes, see ncaab_lines_export.py) is sent to the PRIVATE engine repository by
+# workflow_dispatch (ENGINE_PAT: Actions read & write on the engine repo only). Nothing is committed here.
 on:
   schedule:
-    - cron: "47 10 * * *"   # before the NCAAB engine's morning run (11:13 UTC)
-  workflow_dispatch: {}
+    - cron: "47 10 * * *"   # before the NCAAB engine's morning run (11:07 UTC)
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "full rebuild from this date (YYYY-MM-DD); empty = last 96 h + next 36 h"
+        default: ""
 permissions:
-  contents: write
+  contents: read
 jobs:
   export:
     runs-on: ubuntu-latest
@@ -18,8 +25,5 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-      - name: Save
-        run: |
-          git config user.name "collector"; git config user.email "$(git log -1 --pretty=%ae)"
-          git add ncaab/ && git commit -m "NCAAB lines export" || exit 0
-          for i in 1 2 3; do git pull -q --rebase && git push && break; sleep 10; done
+          ENGINE_PAT: ${{ secrets.ENGINE_PAT }}
+          SINCE: ${{ inputs.since }}

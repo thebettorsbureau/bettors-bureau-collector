@@ -1,59 +1,112 @@
-"""NCAAB lines export (Nov 28): from the 5-minute Supabase snapshots -> one row per game with the OPENER (book 30) and the
-TRUE CLOSE (last consensus book-15 line captured before tip), spread + moneyline. Saved as
-ncaab/an_lines_SEASON.csv in THIS repo (the engine downloads it), so the engine grades line value vs the real close and can
-shadow-test past days. Incremental: games already exported and finished are kept, only newer games are queried.
-env: SUPABASE_URL, SUPABASE_KEY"""
-import os, csv, requests, datetime as dt
+"""NCAAB lines export, v2 (Dec 24 2026, Change 28: closing-line repair + no public publication).
+From the collector's Supabase snapshots -> one row per game: OPENER, and the TRUE CLOSE = the last eligible PREGAME
+observation before the game's VERIFIED start. Spread (home) + moneyline (home/away).
+
+Definitions (shared market-data standard, see docs: Market Data Definitions, Dec 24):
+  verified start  = earliest of: the scheduled start (live_games.start_time), the first in-game score capture
+                    (live_scores), the first in-game odds capture (live_odds.is_live). Game-specific.
+  eligible obs    = live_odds rows with is_live = false AND captured_at < verified start. Rows are stored on change, so the
+                    last eligible row is the market as it stood at the start. Post-start rows are never used, even when
+                    flagged is_live = false (they exist: Dec 24 audit).
+  opener          = first eligible obs, book 30 (AN opener) else book 15 (consensus), per field.
+  close           = last eligible obs, book 15 (consensus), per field. Missing -> empty (never filled from later rows).
+  close_final     = 1 once the verified start has passed (before that the close columns hold the latest pregame line).
+Publication: the file is NOT committed to this (public) repository any more. Rows for games starting in the last
+LOOKBACK_H hours (default 96) and the next AHEAD_H hours (default 36) are sent to the private engine repository by
+workflow_dispatch (ncaab_lines_ingest.yml), gzip+base64, in parts of <= 60,000 characters. Nothing is printed.
+env: SUPABASE_URL, SUPABASE_KEY, ENGINE_PAT; optional SINCE (YYYY-MM-DD; full rebuild from that date), LOOKBACK_H, AHEAD_H"""
+import os, io, csv, gzip, base64, json, time, requests, datetime as dt
 from zoneinfo import ZoneInfo
 SB_URL=(os.environ.get('SUPABASE_URL') or 'https://qkvkupbekkozhmqqvxqh.supabase.co').rstrip('/'); KEY=os.environ['SUPABASE_KEY']
 SB={'apikey':KEY,'Authorization':f'Bearer {KEY}'}
-SINCE=os.environ.get('SINCE','2026-11-01'); SEASON=os.environ.get('SEASON','2026-27')
+ENGINE='thebettorsbureau/bettors-bureau-nba-engine'; PAT=os.environ.get('ENGINE_PAT','')
+NOW=dt.datetime.now(dt.timezone.utc)
+LB=float(os.environ.get('LOOKBACK_H') or 96); AH=float(os.environ.get('AHEAD_H') or 36)
+SINCE=os.environ.get('SINCE') or ''
+FROM=(dt.datetime.fromisoformat(SINCE+'T00:00:00+00:00') if SINCE else NOW-dt.timedelta(hours=LB)); TO=NOW+dt.timedelta(hours=AH)
+FIELDS=['game_id','date_et','start_utc','home','away','open_spread_home','close_spread_home','open_ml_home','open_ml_away','close_ml_home','close_ml_away',
+        'first_seen_utc','home_score','away_score',
+        'start_verified_utc','start_source','close_final','close_captured_utc','close_mins_before_start','open_captured_utc','definition']
 def get(table,params):
-    out=[]; off=0
+    """Stable paging: ORDER BY is always set (Range offsets without an order skip rows while the collector inserts)."""
+    out=[]; off=0; p=dict(params); p.setdefault('order','id')
     while True:
-        r=requests.get(f'{SB_URL}/rest/v1/{table}',params=params,headers={**SB,'Range':f'{off}-{off+999}'},timeout=120); r.raise_for_status()
+        for k in range(4):
+            try:
+                r=requests.get(f'{SB_URL}/rest/v1/{table}',params=p,headers={**SB,'Range':f'{off}-{off+999}'},timeout=120); r.raise_for_status(); break
+            except Exception:
+                if k==3: raise
+                time.sleep(5*(k+1))
         rows=r.json(); out+=rows
         if len(rows)<1000: return out
         off+=1000
-OUTF=f'ncaab/an_lines_{SEASON}.csv'; os.makedirs('ncaab',exist_ok=True)
-KEEP=[]
-if os.path.exists(OUTF):
-    cut=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(hours=8)).isoformat()
-    KEEP=[r for r in csv.DictReader(open(OUTF)) if r['start_utc'] and r['start_utc']<cut and r['close_spread_home']]
-done={str(r['game_id']) for r in KEEP}
-G=get('live_games',{'select':'game_id,start_time,home_team,away_team,status,home_score,away_score','sport':'eq.ncaab','start_time':f'gte.{SINCE}','order':'game_id.asc'})
-G=[g for g in G if str(g['game_id']) not in done]
-print('games to query',len(G),'| kept',len(KEEP),flush=True)
-# the odds table is big: ask for a few games at a time (one big ordered query times out), sort here
-ids=[g['game_id'] for g in G]; O=[]
+ts=lambda s: dt.datetime.fromisoformat(s.replace('Z','+00:00'))
+G=get('live_games',{'select':'game_id,start_time,home_team,away_team,status,home_score,away_score','sport':'eq.ncaab',
+                    'and':f'(start_time.gte.{FROM.isoformat(timespec="seconds")},start_time.lt.{TO.isoformat(timespec="seconds")})','order':'game_id.asc'})
+G=[g for g in G if g.get('start_time')]
+ids=[g['game_id'] for g in G]; O=[]; S={}; L={}
 for i in range(0,len(ids),25):
     chunk=','.join(str(x) for x in ids[i:i+25])
-    O+=get('live_odds',{'select':'game_id,book_id,market,side,value,odds,captured_at','game_id':f'in.({chunk})','book_id':'in.(15,30)',
-                        'market':'in.(spread,moneyline)','is_live':'eq.false','sport':'eq.ncaab'})   # Dec 9: sport filter lets Postgres use the (sport, game_id, market) index; without it the query passed the 8 s API timeout
-O.sort(key=lambda o:o['captured_at'])
-print('odds rows',len(O))
-by={}
+    O+=get('live_odds',{'select':'id,game_id,book_id,market,side,value,odds,captured_at','game_id':f'in.({chunk})','book_id':'in.(15,30)',
+                        'market':'in.(spread,moneyline)','is_live':'eq.false','sport':'eq.ncaab'})
+    for r in get('live_scores',{'select':'id,game_id,captured_at','game_id':f'in.({chunk})','sport':'eq.ncaab'}):
+        c=ts(r['captured_at']); S[r['game_id']]=min(S.get(r['game_id'],c),c)
+for g in ids:   # first in-game odds capture (one indexed row per game)
+    r=get('live_odds',{'select':'game_id,captured_at','game_id':f'eq.{g}','sport':'eq.ncaab','is_live':'eq.true','order':'captured_at.asc','limit':'1'})
+    if r: L[g]=ts(r[0]['captured_at'])
+O.sort(key=lambda o:(o['captured_at'],o['id'])); by={}
 for o in O: by.setdefault(o['game_id'],[]).append(o)
 ET=ZoneInfo('America/New_York'); rows=[]
 for g in G:
-    st=g['start_time']; os_=by.get(g['game_id'],[])
-    if not st or not os_: continue
-    stt=dt.datetime.fromisoformat(st.replace('Z','+00:00'))
-    pre=[o for o in os_ if dt.datetime.fromisoformat(o['captured_at'].replace('Z','+00:00'))<stt]
-    def first(book,mk,side,f):
-        x=[o[f] for o in pre if o['book_id']==book and o['market']==mk and o['side']==side and o[f] is not None]; return x[0] if x else None
-    def last(book,mk,side,f):
-        x=[o[f] for o in pre if o['book_id']==book and o['market']==mk and o['side']==side and o[f] is not None]; return x[-1] if x else None
-    r={'game_id':g['game_id'],'date_et':stt.astimezone(ET).strftime('%Y-%m-%d'),'start_utc':st,'home':g['home_team'],'away':g['away_team'],
-       'open_spread_home':first(30,'spread','home','value') if first(30,'spread','home','value') is not None else first(15,'spread','home','value'),
-       'close_spread_home':last(15,'spread','home','value'),
-       'open_ml_home':first(30,'moneyline','home','odds') if first(30,'moneyline','home','odds') is not None else first(15,'moneyline','home','odds'),
-       'open_ml_away':first(30,'moneyline','away','odds') if first(30,'moneyline','away','odds') is not None else first(15,'moneyline','away','odds'),
-       'close_ml_home':last(15,'moneyline','home','odds'),'close_ml_away':last(15,'moneyline','away','odds'),
-       'first_seen_utc':pre[0]['captured_at'] if pre else None,'home_score':g.get('home_score'),'away_score':g.get('away_score')}
-    rows.append(r)
-rows=KEEP+rows; rows.sort(key=lambda r:(r['date_et'],str(r['game_id'])))
-with open(OUTF,'w',newline='') as fh:
-    w=csv.DictWriter(fh,fieldnames=['game_id','date_et','start_utc','home','away','open_spread_home','close_spread_home','open_ml_home','open_ml_away',
-                                    'close_ml_home','close_ml_away','first_seen_utc','home_score','away_score']); w.writeheader(); w.writerows(rows)
-print('rows',len(rows),flush=True)
+    sched=ts(g['start_time']); cands=[(sched,'scheduled')]+[(x,n) for x,n in ((S.get(g['game_id']),'first_score'),(L.get(g['game_id']),'first_live_odds')) if x]
+    vs,src=min(cands,key=lambda c:c[0]); cut=min(vs,NOW)
+    pre=[o for o in by.get(g['game_id'],[]) if ts(o['captured_at'])<cut]
+    def pick(book,mk,side,f,last):
+        x=[o for o in pre if o['book_id']==book and o['market']==mk and o['side']==side and o[f] is not None]
+        return (x[-1] if last else x[0]) if x else None
+    def op(mk,side,f):
+        o=pick(30,mk,side,f,False) or pick(15,mk,side,f,False); return o
+    v=lambda o,f: None if o is None else o[f]
+    osp,omh,oma=op('spread','home','value'),op('moneyline','home','odds'),op('moneyline','away','odds')
+    csp,cmh,cma=pick(15,'spread','home','value',True),pick(15,'moneyline','home','odds',True),pick(15,'moneyline','away','odds',True)
+    cl=[o for o in (csp,cmh,cma) if o]; lastc=max((ts(o['captured_at']) for o in cl),default=None)
+    opn=[o for o in (osp,omh,oma) if o]; firsto=min((ts(o['captured_at']) for o in opn),default=None)
+    rows.append({'game_id':g['game_id'],'date_et':sched.astimezone(ET).strftime('%Y-%m-%d'),'start_utc':g['start_time'],'home':g['home_team'],'away':g['away_team'],
+       'open_spread_home':v(osp,'value'),'close_spread_home':v(csp,'value'),'open_ml_home':v(omh,'odds'),'open_ml_away':v(oma,'odds'),
+       'close_ml_home':v(cmh,'odds'),'close_ml_away':v(cma,'odds'),'first_seen_utc':pre[0]['captured_at'] if pre else None,
+       'home_score':g.get('home_score'),'away_score':g.get('away_score'),'start_verified_utc':vs.isoformat(),'start_source':src,
+       'close_final':int(vs<=NOW),'close_captured_utc':lastc.isoformat() if lastc else None,
+       'close_mins_before_start':round((vs-lastc).total_seconds()/60,1) if lastc and vs<=NOW else None,
+       'open_captured_utc':firsto.isoformat() if firsto else None,'definition':'v2'})
+rows.sort(key=lambda r:(r['date_et'],str(r['game_id'])))
+# --- hand over to the private engine repo (no file in this public repo; nothing printed but counts)
+parts=[]; cur=[]
+def enc(rs):
+    b=io.StringIO(); w=csv.DictWriter(b,fieldnames=FIELDS); w.writeheader(); w.writerows(rs)
+    return base64.b64encode(gzip.compress(b.getvalue().encode())).decode()
+for r in rows:
+    cur.append(r)
+    if len(enc(cur))>60000: cur.pop(); parts.append(enc(cur)); cur=[r]
+if cur: parts.append(enc(cur))
+run=os.environ.get('GITHUB_RUN_ID','local')
+print('games',len(rows),'| parts',len(parts),'| window',FROM.date(),'->',TO.date(),flush=True)
+if not PAT: raise SystemExit('ENGINE_PAT missing: nothing sent')
+GH={'Authorization':f'Bearer {PAT}','Accept':'application/vnd.github+json'}
+WF=f'https://api.github.com/repos/{ENGINE}/actions/workflows/ncaab_lines_ingest.yml'
+def wait_done(after):
+    """Parts are sent one at a time: wait for the engine's ingest run of this part to finish (a concurrency group keeps
+    only one pending run, so sending all parts at once would drop some)."""
+    for _ in range(80):
+        time.sleep(15)
+        rs=requests.get(f'{WF}/runs',headers=GH,params={'per_page':5,'event':'workflow_dispatch'},timeout=30).json().get('workflow_runs',[])
+        rs=[x for x in rs if x['created_at']>=after]
+        if rs and all(x['status']=='completed' for x in rs):
+            if any(x['conclusion']!='success' for x in rs): raise SystemExit('engine ingest run failed')
+            return
+    raise SystemExit('engine ingest run did not finish in 20 min')
+for i,pl in enumerate(parts,1):
+    after=dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    r=requests.post(f'{WF}/dispatches',headers=GH,json={'ref':'main','inputs':{'payload':pl,'part':str(i),'parts':str(len(parts)),'export_run':run}},timeout=30)
+    if r.status_code!=204: raise SystemExit(f'dispatch part {i} failed: http {r.status_code}')
+    wait_done(after)
+print('sent and ingested',len(parts),'parts')
