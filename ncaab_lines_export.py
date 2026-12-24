@@ -4,7 +4,7 @@ observation before the game's VERIFIED start. Spread (home) + moneyline (home/aw
 
 Definitions (shared market-data standard, see docs: Market Data Definitions, Dec 24):
   verified start  = earliest of: the scheduled start (live_games.start_time), the first in-game score capture
-                    (live_scores), the first in-game odds capture (live_odds.is_live). Game-specific.
+                    (live_scores), the first in-game consensus odds capture (live_odds.is_live, book 15 home ML). Game-specific.
   eligible obs    = live_odds rows with is_live = false AND captured_at < verified start. Rows are stored on change, so the
                     last eligible row is the market as it stood at the start. Post-start rows are never used, even when
                     flagged is_live = false (they exist: Dec 24 audit).
@@ -51,9 +51,10 @@ for i in range(0,len(ids),25):
                         'market':'in.(spread,moneyline)','is_live':'eq.false','sport':'eq.ncaab'})
     for r in get('live_scores',{'select':'id,game_id,captured_at','game_id':f'in.({chunk})','sport':'eq.ncaab'}):
         c=ts(r['captured_at']); S[r['game_id']]=min(S.get(r['game_id'],c),c)
-for g in ids:   # first in-game odds capture (one indexed row per game)
-    r=get('live_odds',{'select':'game_id,captured_at','game_id':f'eq.{g}','sport':'eq.ncaab','is_live':'eq.true','order':'captured_at.asc','limit':'1'})
-    if r: L[g]=ts(r[0]['captured_at'])
+    # first in-game odds capture: consensus home-moneyline in-game rows (one per change; chunked, ordered)
+    for r in get('live_odds',{'select':'id,game_id,captured_at','game_id':f'in.({chunk})','sport':'eq.ncaab','is_live':'eq.true',
+                              'book_id':'eq.15','market':'eq.moneyline','side':'eq.home'}):
+        c=ts(r['captured_at']); L[r['game_id']]=min(L.get(r['game_id'],c),c)
 O.sort(key=lambda o:(o['captured_at'],o['id'])); by={}
 for o in O: by.setdefault(o['game_id'],[]).append(o)
 ET=ZoneInfo('America/New_York'); rows=[]
