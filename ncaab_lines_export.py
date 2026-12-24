@@ -36,8 +36,8 @@ FIELDS=['game_id','date_et','start_utc','home','away','open_spread_home','close_
         'first_seen_utc','home_score','away_score',
         'start_verified_utc','start_source','close_final','close_captured_utc','close_mins_before_start','open_captured_utc','definition']
 def get(table,params):
-    """Stable paging: ORDER BY is always set (Range offsets without an order skip rows while the collector inserts)."""
-    out=[]; off=0; p=dict(params); p.setdefault('order','id')
+    """Stable paging: a total ORDER BY is always set (Range offsets without an order skip rows while the collector inserts)."""
+    out=[]; off=0; p=dict(params); p.setdefault('order','game_id.asc,id.asc')   # game_id first: keeps PostgREST on the game index (order=id alone scanned the pkey and timed out)
     while True:
         for k in range(4):
             try:
