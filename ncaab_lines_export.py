@@ -14,8 +14,14 @@ Definitions (shared market-data standard, see docs: Market Data Definitions, Dec
 Publication: the file is NOT committed to this (public) repository any more. Rows for games starting in the last
 LOOKBACK_H hours (default 96) and the next AHEAD_H hours (default 36) are sent to the private engine repository by
 workflow_dispatch (ncaab_lines_ingest.yml), gzip+base64, in parts of <= 60,000 characters. Nothing is printed.
-env: SUPABASE_URL, SUPABASE_KEY, ENGINE_PAT; optional SINCE (YYYY-MM-DD; full rebuild from that date), LOOKBACK_H, AHEAD_H"""
+env: SUPABASE_URL, SUPABASE_KEY, ENGINE_PAT; optional SINCE / UNTIL (YYYY-MM-DD; rebuild window, e.g. one month per run), LOOKBACK_H, AHEAD_H"""
 import os, io, csv, gzip, base64, json, time, requests, datetime as dt
+import sys, traceback
+def _hook(t, e, tb):   # failures are reported as annotations (run logs are not readable from our tooling); no secrets in messages
+    print(f"::error title=ncaab export::{t.__name__}: {str(e)[:300]} at line {traceback.extract_tb(tb)[-1].lineno}", flush=True)
+sys.excepthook=_hook
+def die(msg):
+    print(f"::error title=ncaab export::{msg}", flush=True); raise SystemExit(1)
 from zoneinfo import ZoneInfo
 SB_URL=(os.environ.get('SUPABASE_URL') or 'https://qkvkupbekkozhmqqvxqh.supabase.co').rstrip('/'); KEY=os.environ['SUPABASE_KEY']
 SB={'apikey':KEY,'Authorization':f'Bearer {KEY}'}
@@ -23,7 +29,9 @@ ENGINE='thebettorsbureau/bettors-bureau-nba-engine'; PAT=os.environ.get('ENGINE_
 NOW=dt.datetime.now(dt.timezone.utc)
 LB=float(os.environ.get('LOOKBACK_H') or 96); AH=float(os.environ.get('AHEAD_H') or 36)
 SINCE=os.environ.get('SINCE') or ''
-FROM=(dt.datetime.fromisoformat(SINCE+'T00:00:00+00:00') if SINCE else NOW-dt.timedelta(hours=LB)); TO=NOW+dt.timedelta(hours=AH)
+UNTIL=os.environ.get('UNTIL') or ''
+FROM=(dt.datetime.fromisoformat(SINCE+'T00:00:00+00:00') if SINCE else NOW-dt.timedelta(hours=LB))
+TO=(dt.datetime.fromisoformat(UNTIL+'T00:00:00+00:00') if UNTIL else NOW+dt.timedelta(hours=AH))
 FIELDS=['game_id','date_et','start_utc','home','away','open_spread_home','close_spread_home','open_ml_home','open_ml_away','close_ml_home','close_ml_away',
         'first_seen_utc','home_score','away_score',
         'start_verified_utc','start_source','close_final','close_captured_utc','close_mins_before_start','open_captured_utc','definition']
@@ -90,8 +98,8 @@ for r in rows:
     if len(enc(cur))>60000: cur.pop(); parts.append(enc(cur)); cur=[r]
 if cur: parts.append(enc(cur))
 run=os.environ.get('GITHUB_RUN_ID','local')
-print('games',len(rows),'| parts',len(parts),'| window',FROM.date(),'->',TO.date(),flush=True)
-if not PAT: raise SystemExit('ENGINE_PAT missing: nothing sent')
+print(f"::notice title=ncaab export::games {len(rows)} | parts {len(parts)} | window {FROM.date()} -> {TO.date()}",flush=True)
+if not PAT: die('ENGINE_PAT missing: nothing sent')
 GH={'Authorization':f'Bearer {PAT}','Accept':'application/vnd.github+json'}
 WF=f'https://api.github.com/repos/{ENGINE}/actions/workflows/ncaab_lines_ingest.yml'
 def wait_done(after):
@@ -102,12 +110,12 @@ def wait_done(after):
         rs=requests.get(f'{WF}/runs',headers=GH,params={'per_page':5,'event':'workflow_dispatch'},timeout=30).json().get('workflow_runs',[])
         rs=[x for x in rs if x['created_at']>=after]
         if rs and all(x['status']=='completed' for x in rs):
-            if any(x['conclusion']!='success' for x in rs): raise SystemExit('engine ingest run failed')
+            if any(x['conclusion']!='success' for x in rs): die('engine ingest run failed')
             return
-    raise SystemExit('engine ingest run did not finish in 20 min')
+    die('engine ingest run did not finish in 20 min')
 for i,pl in enumerate(parts,1):
     after=dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     r=requests.post(f'{WF}/dispatches',headers=GH,json={'ref':'main','inputs':{'payload':pl,'part':str(i),'parts':str(len(parts)),'export_run':run}},timeout=30)
-    if r.status_code!=204: raise SystemExit(f'dispatch part {i} failed: http {r.status_code}')
+    if r.status_code!=204: die(f'dispatch part {i} failed: http {r.status_code} {r.text[:200]}')
     wait_done(after)
-print('sent and ingested',len(parts),'parts')
+print(f'::notice title=ncaab export::sent and ingested {len(parts)} parts')

@@ -10,6 +10,9 @@ on:
       since:
         description: "full rebuild from this date (YYYY-MM-DD); empty = last 96 h + next 36 h"
         default: ""
+      until:
+        description: "rebuild window end (YYYY-MM-DD, exclusive); empty = now + 36 h"
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -27,3 +30,4 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           ENGINE_PAT: ${{ secrets.ENGINE_PAT }}
           SINCE: ${{ inputs.since }}
+          UNTIL: ${{ inputs.until }}
