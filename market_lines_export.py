@@ -9,10 +9,11 @@ Same definitions as the NCAAB v2 export (Market Data Definitions, Dec 24/25), ex
   close           = last eligible obs per field, book 15 (AN consensus). Missing -> empty. Never filled from a later row,
                     another book or an earlier snapshot.
 Cutoff review fields (not used for the close): actual_start_utc = earliest in-game capture (score or live odds);
-  delay_mins = actual - scheduled; late_obs = not-live consensus rows captured between the scheduled start and the actual
-  start (candidate legitimate pregame observations excluded by the conservative scheduled cutoff); late_close_* = the
-  close if the cutoff were the actual start. In-game captures lag the true start by up to one collector cycle (~5 min),
-  so late_obs is an upper bound.
+  delay_mins = actual - scheduled. An ESPN first-play check (NBA, 19 games, Dec 25) put the true tip 10-18 min after the
+  scheduled time and the in-game capture 0.5-5.0 min after the true tip. So rows captured before (actual - 6 min) are
+  certainly pregame. late_obs = consensus not-live rows captured between the scheduled start and max(scheduled,
+  actual - 6 min) (legitimate pregame observations that the conservative scheduled cutoff excludes); late_close_* = the
+  close with that later, still-pregame cutoff. Reported side by side; the canonical close stays at the verified start.
 Publication: nothing is committed to this public repository. One payload per part (all sports, `sport` column), gzip+base64,
 <= 60,000 characters, dispatched to the private engine repository (market_lines_ingest.yml), one part at a time.
 env: SUPABASE_URL, SUPABASE_KEY, ENGINE_PAT; SPORTS (default nba,nhl,nfl,ncaab); optional SINCE / UNTIL (YYYY-MM-DD), LOOKBACK_H, AHEAD_H"""
@@ -88,10 +89,10 @@ for SP in SPORTS:
         act=min([x for x in (fs,fl) if x],default=None)
         late={}; nlate=None; dly=None
         if act:
-            dly=round((act-sched).total_seconds()/60,1)
-            if act>sched and act<=NOW:
-                win=[o for o in allo if o['book_id']==15 and sched<=ts(o['captured_at'])<act]; nlate=len(win)
-                pa=[o for o in allo if ts(o['captured_at'])<act]
+            dly=round((act-sched).total_seconds()/60,1); lc=max(sched,act-dt.timedelta(minutes=6))
+            if lc>sched and act<=NOW:
+                win=[o for o in allo if o['book_id']==15 and sched<=ts(o['captured_at'])<lc]; nlate=len(win)
+                pa=[o for o in allo if ts(o['captured_at'])<lc]
                 late={'late_close_spread_home':v(pick(pa,15,'spread','home','value',True),'value'),'late_close_ml_home':v(pick(pa,15,'moneyline','home','odds',True),'odds'),
                       'late_close_ml_away':v(pick(pa,15,'moneyline','away','odds',True),'odds'),'late_close_total':v(pick(pa,15,'total','over','value',True),'value')}
             else: nlate=0
