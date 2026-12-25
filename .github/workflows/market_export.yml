@@ -1,0 +1,32 @@
+name: Market lines export (all sports)
+# Dec 25 2026 (Change 31, approved): verified-start closing lines for NBA, NHL, NFL (+ NCAAB copy with totals).
+# Computed here (free public-repo minutes) and sent to the PRIVATE engine repository by workflow_dispatch
+# (ENGINE_PAT: Actions read & write on the engine repo only). Nothing is committed to this repository.
+on:
+  schedule:
+    - cron: "53 10 * * *"   # once a day, after the NCAAB export; window = last 96 h + next 36 h
+  workflow_dispatch:
+    inputs:
+      sports: {description: "comma list: nba,nhl,nfl,ncaab", default: "nba,nhl,nfl,ncaab"}
+      since: {description: "rebuild from (YYYY-MM-DD); empty = last 96 h", default: ""}
+      until: {description: "rebuild until (YYYY-MM-DD, exclusive); empty = now + 36 h", default: ""}
+permissions:
+  contents: read
+concurrency: {group: market-export, cancel-in-progress: false}
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install requests
+      - run: python market_lines_export.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          ENGINE_PAT: ${{ secrets.ENGINE_PAT }}
+          SPORTS: ${{ inputs.sports }}
+          SINCE: ${{ inputs.since }}
+          UNTIL: ${{ inputs.until }}
